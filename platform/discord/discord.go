@@ -43,6 +43,7 @@ type interactionReplyCtx struct {
 type Platform struct {
 	token                      string
 	allowFrom                  string
+	allowedChannelIDs          map[string]struct{}
 	guildID                    string // optional: per-guild registration (instant) vs global (up to 1h propagation)
 	groupReplyAll              bool
 	shareSessionInChannel      bool
@@ -67,6 +68,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	}
 	allowFrom, _ := opts["allow_from"].(string)
 	core.CheckAllowFrom("discord", allowFrom)
+	allowedChannelIDs := parseAllowedDiscordChannelIDs(opts["allowed_channel_ids"])
 	guildID, _ := opts["guild_id"].(string)
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
@@ -89,6 +91,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	return &Platform{
 		token:                      token,
 		allowFrom:                  allowFrom,
+		allowedChannelIDs:          allowedChannelIDs,
 		guildID:                    guildID,
 		groupReplyAll:              groupReplyAll,
 		shareSessionInChannel:      shareSessionInChannel,
@@ -100,6 +103,52 @@ func New(opts map[string]any) (core.Platform, error) {
 }
 
 func (p *Platform) Name() string { return "discord" }
+
+func parseAllowedDiscordChannelIDs(v any) map[string]struct{} {
+	raw, _ := v.(string)
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	out := make(map[string]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		id := strings.TrimSpace(part)
+		if id == "" {
+			continue
+		}
+		out[id] = struct{}{}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (p *Platform) isAllowedChannelID(channelID string) bool {
+	if len(p.allowedChannelIDs) == 0 {
+		return true
+	}
+	if _, ok := p.allowedChannelIDs[channelID]; ok {
+		return true
+	}
+	if p.session == nil {
+		return false
+	}
+	ch, err := p.session.State.Channel(channelID)
+	if err != nil || ch == nil {
+		ch, err = p.session.Channel(channelID)
+		if err != nil || ch == nil {
+			slog.Debug("discord: resolve channel for allowlist failed", "channel", channelID, "error", err)
+			return false
+		}
+	}
+	if ch.ParentID != "" {
+		if _, ok := p.allowedChannelIDs[ch.ParentID]; ok {
+			return true
+		}
+	}
+	return false
+}
 
 func (p *Platform) makeSessionKey(channelID string, userID string) string {
 	return buildSessionKey(channelID, userID, p.shareSessionInChannel)
@@ -448,14 +497,18 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 			return
 		}
 
-		if m.Author.Bot || m.Author.ID == p.botID {
+		if m.Author.ID == p.botID {
+			return
+		}
+		if !p.isAllowedChannelID(m.ChannelID) {
+			slog.Debug("discord: ignoring message from disallowed channel", "channel", m.ChannelID)
 			return
 		}
 		if core.IsOldMessage(m.Timestamp) {
 			slog.Debug("discord: ignoring old message after restart", "timestamp", m.Timestamp)
 			return
 		}
-		if !core.AllowList(p.allowFrom, m.Author.ID) {
+		if !m.Author.Bot && !core.AllowList(p.allowFrom, m.Author.ID) {
 			slog.Debug("discord: message from unauthorized user", "user", m.Author.ID)
 			return
 		}
@@ -479,9 +532,18 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 			}
 		}
 
-		slog.Debug("discord: message received", "user", m.Author.Username, "channel", m.ChannelID)
+		slog.Debug("discord: message received",
+			"user", m.Author.Username,
+			"channel", m.ChannelID,
+			"author_bot", m.Author.Bot,
+			"webhook_id", m.WebhookID,
+		)
 
-		sessionKey := p.makeSessionKey(m.ChannelID, m.Author.ID)
+		sessionUserID := m.Author.ID
+		if m.Author.Bot && m.WebhookID != "" {
+			sessionUserID = "webhook:" + m.WebhookID
+		}
+		sessionKey := p.makeSessionKey(m.ChannelID, sessionUserID)
 		rctx := replyContext{channelID: m.ChannelID, messageID: m.ID}
 		if p.threadIsolation && m.GuildID != "" {
 			threadSessionKey, threadCtx, err := resolveThreadReplyContext(m, p.botID, sessionThreadOps{session: p.session})
@@ -529,7 +591,7 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 		msg := &core.Message{
 			SessionKey: sessionKey, Platform: "discord",
 			MessageID: m.ID,
-			UserID:    m.Author.ID, UserName: m.Author.Username,
+			UserID:    sessionUserID, UserName: m.Author.Username,
 			ChatName: p.resolveChannelName(m.ChannelID),
 			Content:  m.Content, Images: images, Audio: audio, ReplyCtx: rctx,
 		}

@@ -27,6 +27,7 @@ type codexSession struct {
 	workDir   string
 	model     string
 	effort    string
+	tier      string
 	mode      string
 	extraEnv  []string
 	events    chan core.Event
@@ -42,16 +43,71 @@ type codexSession struct {
 	pendingMsgs []string // buffered agent_message texts awaiting classification
 }
 
+type codexTurnTrace struct {
+	start                time.Time
+	resume               bool
+	model                string
+	effort               string
+	tier                 string
+	promptLen            int
+	imageCount           int
+	firstStdoutAt        time.Time
+	firstEventAt         time.Time
+	firstEventType       string
+	firstThinkingAt      time.Time
+	firstAssistantTextAt time.Time
+	firstToolUseAt       time.Time
+	firstToolName        string
+	toolUses             int
+	toolResults          int
+}
+
+func envValue(env []string, key string) string {
+	for _, pair := range env {
+		if k, v, ok := strings.Cut(pair, "="); ok && k == key {
+			return v
+		}
+	}
+	return ""
+}
+
+func sanitizeParentEnv(base []string) ([]string, []string) {
+	if len(base) == 0 {
+		return nil, nil
+	}
+	blocked := map[string]struct{}{
+		"CODEX_THREAD_ID": {},
+		"CODEX_CI":        {},
+		"MOM_MODEL":       {},
+	}
+	out := make([]string, 0, len(base))
+	removed := make([]string, 0, len(blocked))
+	for _, pair := range base {
+		k, _, ok := strings.Cut(pair, "=")
+		if !ok {
+			out = append(out, pair)
+			continue
+		}
+		if _, deny := blocked[k]; deny {
+			removed = append(removed, k)
+			continue
+		}
+		out = append(out, pair)
+	}
+	return out, removed
+}
+
 var codexSessionCloseTimeout = 8 * time.Second
 var codexSessionForceKillWait = 2 * time.Second
 
-func newCodexSession(ctx context.Context, workDir, model, effort, mode, resumeID string, extraEnv []string) (*codexSession, error) {
+func newCodexSession(ctx context.Context, workDir, model, effort, tier, mode, resumeID string, extraEnv []string) (*codexSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 
 	cs := &codexSession{
 		workDir:  workDir,
 		model:    model,
 		effort:   effort,
+		tier:     tier,
 		mode:     mode,
 		extraEnv: extraEnv,
 		events:   make(chan core.Event, 64),
@@ -87,15 +143,23 @@ func (cs *codexSession) Send(prompt string, images []core.ImageAttachment, files
 
 	isResume := cs.CurrentSessionID() != ""
 	args := cs.buildExecArgs(prompt, imagePaths)
+	trace := &codexTurnTrace{
+		start:      time.Now(),
+		resume:     isResume,
+		model:      cs.model,
+		effort:     cs.effort,
+		tier:       cs.tier,
+		promptLen:  len(prompt),
+		imageCount: len(imagePaths),
+	}
 
 	slog.Debug("codexSession: launching", "resume", isResume, "args", core.RedactArgs(args))
 
 	cmd := exec.CommandContext(cs.ctx, "codex", args...)
 	cmd.Dir = cs.workDir
 	prepareCmdForKill(cmd)
-	if len(cs.extraEnv) > 0 {
-		cmd.Env = core.MergeEnv(os.Environ(), cs.extraEnv)
-	}
+	baseEnv, removedEnvKeys := sanitizeParentEnv(os.Environ())
+	cmd.Env = core.MergeEnv(baseEnv, cs.extraEnv)
 	cmd.Stdin = strings.NewReader(prompt)
 
 	stdout, err := cmd.StdoutPipe()
@@ -109,10 +173,23 @@ func (cs *codexSession) Send(prompt string, images []core.ImageAttachment, files
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("codexSession: start: %w", err)
 	}
+	slog.Info("codexSession: subprocess started",
+		"pid", cmd.Process.Pid,
+		"resume", trace.resume,
+		"model", trace.model,
+		"reasoning_effort", trace.effort,
+		"service_tier", trace.tier,
+		"codex_home", envValue(cmd.Env, "CODEX_HOME"),
+		"env_keys", envKeys(cs.extraEnv),
+		"sanitized_parent_env_keys", removedEnvKeys,
+		"prompt_len", trace.promptLen,
+		"images", trace.imageCount,
+		"start_elapsed", time.Since(trace.start),
+	)
 	cs.addCmd(cmd)
 
 	cs.wg.Add(1)
-	go cs.readLoop(cmd, stdout, &stderrBuf)
+	go cs.readLoop(cmd, stdout, &stderrBuf, trace)
 
 	return nil
 }
@@ -171,6 +248,9 @@ func (cs *codexSession) buildExecArgs(prompt string, imagePaths []string) []stri
 	if cs.effort != "" {
 		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", cs.effort))
 	}
+	if cs.tier != "" {
+		args = append(args, "-c", fmt.Sprintf("service_tier=%q", cs.tier))
+	}
 
 	if isResume {
 		args = append(args, tid)
@@ -202,7 +282,7 @@ func codexImageExt(mime string) string {
 	}
 }
 
-func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer) {
+func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, trace *codexTurnTrace) {
 	defer cs.wg.Done()
 	defer func() {
 		defer cs.removeCmd(cmd)
@@ -221,9 +301,34 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 		if tid := cs.CurrentSessionID(); tid != "" {
 			patchSessionSource(tid)
 		}
+		slog.Info("codexSession: turn trace",
+			"resume", trace.resume,
+			"model", trace.model,
+			"reasoning_effort", trace.effort,
+			"service_tier", trace.tier,
+			"prompt_len", trace.promptLen,
+			"images", trace.imageCount,
+			"first_stdout", trace.elapsedSince(trace.firstStdoutAt),
+			"first_event", trace.elapsedSince(trace.firstEventAt),
+			"first_event_type", trace.firstEventType,
+			"first_thinking", trace.elapsedSince(trace.firstThinkingAt),
+			"first_assistant_text", trace.elapsedSince(trace.firstAssistantTextAt),
+			"first_tool_use", trace.elapsedSince(trace.firstToolUseAt),
+			"first_tool_name", trace.firstToolName,
+			"tool_uses", trace.toolUses,
+			"tool_results", trace.toolResults,
+			"total_elapsed", time.Since(trace.start),
+		)
 	}()
 
 	if err := readJSONLines(stdout, func(line []byte) error {
+		if trace.firstStdoutAt.IsZero() {
+			trace.firstStdoutAt = time.Now()
+			slog.Info("codexSession: first stdout",
+				"elapsed", trace.elapsedSince(trace.firstStdoutAt),
+				"resume", trace.resume,
+			)
+		}
 		lineText := string(line)
 		if lineText == "" {
 			return nil
@@ -237,7 +342,7 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 			return nil
 		}
 
-		cs.handleEvent(raw)
+		cs.handleEvent(raw, trace)
 		return nil
 	}); err != nil {
 		slog.Error("codexSession: read stdout error", "error", err)
@@ -275,8 +380,9 @@ func readJSONLines(r io.Reader, handle func([]byte) error) error {
 	}
 }
 
-func (cs *codexSession) handleEvent(raw map[string]any) {
+func (cs *codexSession) handleEvent(raw map[string]any, trace *codexTurnTrace) {
 	eventType, _ := raw["type"].(string)
+	trace.markEvent(eventType)
 
 	switch eventType {
 	case "thread.started":
@@ -290,10 +396,10 @@ func (cs *codexSession) handleEvent(raw map[string]any) {
 		slog.Debug("codexSession: turn started")
 
 	case "item.started":
-		cs.handleItemStarted(raw)
+		cs.handleItemStarted(raw, trace)
 
 	case "item.completed":
-		cs.handleItemCompleted(raw)
+		cs.handleItemCompleted(raw, trace)
 
 	case "turn.completed":
 		cs.flushPendingAsText()
@@ -379,7 +485,7 @@ var codexToolNames = map[string]string{
 	"mcp_tool":         "MCP",
 }
 
-func (cs *codexSession) handleItemStarted(raw map[string]any) {
+func (cs *codexSession) handleItemStarted(raw map[string]any, trace *codexTurnTrace) {
 	item, ok := raw["item"].(map[string]any)
 	if !ok {
 		slog.Debug("codexSession: item.started missing item field")
@@ -398,6 +504,12 @@ func (cs *codexSession) handleItemStarted(raw map[string]any) {
 	switch itemType {
 	case "command_execution":
 		command, _ := item["command"].(string)
+		trace.markToolUse("Bash")
+		slog.Info("codexSession: tool started",
+			"tool", "Bash",
+			"elapsed", time.Since(trace.start),
+			"input_preview", truncate(command, 200),
+		)
 		evt := core.Event{Type: core.EventToolUse, ToolName: "Bash", ToolInput: command}
 		select {
 		case cs.events <- evt:
@@ -407,6 +519,12 @@ func (cs *codexSession) handleItemStarted(raw map[string]any) {
 	case "function_call":
 		name, _ := item["name"].(string)
 		args, _ := item["arguments"].(string)
+		trace.markToolUse(name)
+		slog.Info("codexSession: tool started",
+			"tool", name,
+			"elapsed", time.Since(trace.start),
+			"input_preview", truncate(args, 200),
+		)
 		evt := core.Event{Type: core.EventToolUse, ToolName: name, ToolInput: args}
 		select {
 		case cs.events <- evt:
@@ -418,7 +536,7 @@ func (cs *codexSession) handleItemStarted(raw map[string]any) {
 	// their EventToolUse is emitted from handleItemCompleted instead.
 }
 
-func (cs *codexSession) handleItemCompleted(raw map[string]any) {
+func (cs *codexSession) handleItemCompleted(raw map[string]any, trace *codexTurnTrace) {
 	item, ok := raw["item"].(map[string]any)
 	if !ok {
 		slog.Debug("codexSession: item.completed missing item field")
@@ -431,6 +549,7 @@ func (cs *codexSession) handleItemCompleted(raw map[string]any) {
 	case "reasoning":
 		text := extractItemText(item, "summary", "summary_text")
 		if text != "" {
+			trace.markThinking()
 			evt := core.Event{Type: core.EventThinking, Content: text}
 			select {
 			case cs.events <- evt:
@@ -442,6 +561,7 @@ func (cs *codexSession) handleItemCompleted(raw map[string]any) {
 	case "agent_message", "message":
 		text := extractItemText(item, "content", "output_text")
 		if text != "" {
+			trace.markAssistantText()
 			cs.pendingMsgs = append(cs.pendingMsgs, text)
 		}
 
@@ -455,6 +575,14 @@ func (cs *codexSession) handleItemCompleted(raw map[string]any) {
 
 		slog.Debug("codexSession: command completed",
 			"command", truncate(command, 100),
+			"status", status,
+			"exit_code", code,
+			"output_len", len(output),
+		)
+		trace.toolResults++
+		slog.Info("codexSession: tool completed",
+			"tool", "Bash",
+			"elapsed", time.Since(trace.start),
 			"status", status,
 			"exit_code", code,
 			"output_len", len(output),
@@ -481,6 +609,13 @@ func (cs *codexSession) handleItemCompleted(raw map[string]any) {
 		slog.Debug("codexSession: function_call completed",
 			"name", name, "status", status, "output_len", len(output),
 		)
+		trace.toolResults++
+		slog.Info("codexSession: tool completed",
+			"tool", name,
+			"elapsed", time.Since(trace.start),
+			"status", status,
+			"output_len", len(output),
+		)
 		evt := core.Event{
 			Type:        core.EventToolResult,
 			ToolName:    name,
@@ -506,6 +641,12 @@ func (cs *codexSession) handleItemCompleted(raw map[string]any) {
 	default:
 		if toolName, known := codexToolNames[itemType]; known {
 			input := codexExtractToolInput(item)
+			trace.markToolUse(toolName)
+			slog.Info("codexSession: tool observed",
+				"tool", toolName,
+				"elapsed", time.Since(trace.start),
+				"input_preview", truncate(input, 200),
+			)
 			evt := core.Event{Type: core.EventToolUse, ToolName: toolName, ToolInput: input}
 			select {
 			case cs.events <- evt:
@@ -515,6 +656,44 @@ func (cs *codexSession) handleItemCompleted(raw map[string]any) {
 		} else {
 			slog.Debug("codexSession: unhandled item type", "item_type", itemType)
 		}
+	}
+}
+
+func (t *codexTurnTrace) elapsedSince(at time.Time) time.Duration {
+	if at.IsZero() {
+		return 0
+	}
+	return at.Sub(t.start)
+}
+
+func (t *codexTurnTrace) markEvent(eventType string) {
+	if t.firstEventAt.IsZero() {
+		t.firstEventAt = time.Now()
+		t.firstEventType = eventType
+		slog.Info("codexSession: first event",
+			"type", eventType,
+			"elapsed", t.elapsedSince(t.firstEventAt),
+		)
+	}
+}
+
+func (t *codexTurnTrace) markThinking() {
+	if t.firstThinkingAt.IsZero() {
+		t.firstThinkingAt = time.Now()
+	}
+}
+
+func (t *codexTurnTrace) markAssistantText() {
+	if t.firstAssistantTextAt.IsZero() {
+		t.firstAssistantTextAt = time.Now()
+	}
+}
+
+func (t *codexTurnTrace) markToolUse(toolName string) {
+	t.toolUses++
+	if t.firstToolUseAt.IsZero() {
+		t.firstToolUseAt = time.Now()
+		t.firstToolName = toolName
 	}
 }
 

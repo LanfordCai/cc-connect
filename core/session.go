@@ -203,6 +203,19 @@ func (sm *SessionManager) StorePath() string {
 	return sm.storePath
 }
 
+// Reset clears all in-memory sessions and persists an empty snapshot.
+func (sm *SessionManager) Reset() {
+	sm.mu.Lock()
+	sm.sessions = make(map[string]*Session)
+	sm.activeSession = make(map[string]string)
+	sm.userSessions = make(map[string][]string)
+	sm.sessionNames = make(map[string]string)
+	sm.userMeta = make(map[string]*UserMeta)
+	sm.counter = 0
+	sm.mu.Unlock()
+	sm.Save()
+}
+
 func (sm *SessionManager) nextID() string {
 	sm.counter++
 	return fmt.Sprintf("s%d", sm.counter)

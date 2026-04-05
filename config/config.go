@@ -206,6 +206,7 @@ type ProjectConfig struct {
 	ShowContextIndicator *bool        `toml:"show_context_indicator,omitempty"`
 	Quiet                *bool        `toml:"quiet,omitempty"`             // project-level quiet mode; overrides global setting
 	InjectSender         *bool        `toml:"inject_sender,omitempty"`     // prepend sender identity (platform + user ID) to each message sent to the agent
+	LogFullMessages      *bool        `toml:"log_full_messages,omitempty"` // log full inbound message content for debugging; project-level
 	DisabledCommands     []string     `toml:"disabled_commands,omitempty"` // commands to disable for this project (e.g. ["restart", "upgrade"])
 	AdminFrom            string       `toml:"admin_from,omitempty"`        // comma-separated user IDs allowed to run privileged commands; "*" = all allowed users
 	Users                *UsersConfig `toml:"users,omitempty"`             // per-user role config; nil = legacy behavior

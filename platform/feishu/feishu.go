@@ -306,14 +306,12 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 			return p.onBotMenu(event)
 		})
 
-	// Lark international version uses Webhook mode, not WebSocket long connection
-	// Feishu domestic version supports WebSocket long connection
-	if p.platformName == "lark" {
-		return p.startWebhookMode()
+		// Prefer the SDK WebSocket transport for both Feishu and Lark.
+		// Keep webhook support available in the codebase for users who still
+		// want to terminate inbound callbacks over HTTP, but default runtime
+		// startup to WebSocket because current Lark docs explicitly support it.
+		return p.startWebSocketMode()
 	}
-
-	return p.startWebSocketMode()
-}
 
 // startWebSocketMode starts the WebSocket long connection mode (for Feishu domestic version)
 func (p *Platform) startWebSocketMode() error {

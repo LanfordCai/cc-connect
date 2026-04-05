@@ -31,9 +31,11 @@ type Agent struct {
 	workDir         string
 	model           string
 	reasoningEffort string
+	serviceTier     string
 	mode            string // "suggest" | "auto-edit" | "full-auto" | "yolo"
 	providers       []core.ProviderConfig
 	activeIdx       int // -1 = no provider set
+	extraEnv        []string
 	sessionEnv      []string
 	mu              sync.RWMutex
 }
@@ -45,20 +47,69 @@ func New(opts map[string]any) (core.Agent, error) {
 	}
 	model, _ := opts["model"].(string)
 	reasoningEffort, _ := opts["reasoning_effort"].(string)
+	serviceTier, _ := opts["service_tier"].(string)
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
+	extraEnv := envPairsFromOpts(opts)
 
 	if _, err := exec.LookPath("codex"); err != nil {
 		return nil, fmt.Errorf("codex: 'codex' CLI not found in PATH, install with: npm install -g @openai/codex")
 	}
 
-	return &Agent{
+	agent := &Agent{
 		workDir:         workDir,
 		model:           model,
 		reasoningEffort: normalizeReasoningEffort(reasoningEffort),
+		serviceTier:     normalizeServiceTier(serviceTier),
 		mode:            mode,
 		activeIdx:       -1,
-	}, nil
+		extraEnv:        extraEnv,
+	}
+	slog.Info("codex: agent configured",
+		"work_dir", agent.workDir,
+		"model", agent.model,
+		"reasoning_effort", agent.reasoningEffort,
+		"service_tier", agent.serviceTier,
+		"extra_env_keys", envKeys(extraEnv),
+	)
+	return agent, nil
+}
+
+func envPairsFromOpts(opts map[string]any) []string {
+	raw, ok := opts["env"]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch m := raw.(type) {
+	case map[string]string:
+		var out []string
+		for k, v := range m {
+			out = append(out, k+"="+v)
+		}
+		return out
+	case map[string]any:
+		var out []string
+		for k, v := range m {
+			out = append(out, fmt.Sprintf("%s=%v", k, v))
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func envKeys(env []string) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(env))
+	for _, pair := range env {
+		if k, _, ok := strings.Cut(pair, "="); ok && k != "" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func normalizeMode(raw string) string {
@@ -86,6 +137,19 @@ func normalizeReasoningEffort(raw string) string {
 		return "high"
 	case "xhigh", "x-high", "very-high":
 		return "xhigh"
+	default:
+		return ""
+	}
+}
+
+func normalizeServiceTier(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "fast":
+		return "fast"
+	case "flex":
+		return "flex"
 	default:
 		return ""
 	}
@@ -130,6 +194,19 @@ func (a *Agent) GetReasoningEffort() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.reasoningEffort
+}
+
+func (a *Agent) SetServiceTier(tier string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.serviceTier = normalizeServiceTier(tier)
+	slog.Info("codex: service tier changed", "service_tier", a.serviceTier)
+}
+
+func (a *Agent) GetServiceTier() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.serviceTier
 }
 
 func (a *Agent) AvailableReasoningEfforts() []string {
@@ -294,7 +371,9 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	mode := a.mode
 	model := a.model
 	reasoningEffort := a.reasoningEffort
+	serviceTier := a.serviceTier
 	extraEnv := a.providerEnvLocked()
+	extraEnv = append(extraEnv, a.extraEnv...)
 	extraEnv = append(extraEnv, a.sessionEnv...)
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
 		if m := a.providers[a.activeIdx].Model; m != "" {
@@ -303,7 +382,16 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	}
 	a.mu.Unlock()
 
-	return newCodexSession(ctx, a.workDir, model, reasoningEffort, mode, sessionID, extraEnv)
+	slog.Info("codex: starting session",
+		"session_id", sessionID,
+		"work_dir", a.workDir,
+		"model", model,
+		"reasoning_effort", reasoningEffort,
+		"service_tier", serviceTier,
+		"env_keys", envKeys(extraEnv),
+	)
+
+	return newCodexSession(ctx, a.workDir, model, reasoningEffort, serviceTier, mode, sessionID, extraEnv)
 }
 
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {

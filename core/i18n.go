@@ -481,6 +481,7 @@ const (
 	MsgBuiltinCmdDoctor    MsgKey = "doctor"
 	MsgBuiltinCmdUpgrade   MsgKey = "upgrade"
 	MsgBuiltinCmdRestart   MsgKey = "restart"
+	MsgBuiltinCmdReset     MsgKey = "reset"
 	MsgBuiltinCmdStatus    MsgKey = "status"
 	MsgBuiltinCmdUsage     MsgKey = "usage"
 	MsgBuiltinCmdVersion   MsgKey = "version"
@@ -3235,6 +3236,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "重啟 cc-connect 服務",
 		LangJapanese:           "cc-connect サービスを再起動",
 		LangSpanish:            "Reiniciar el servicio cc-connect",
+	},
+	MsgBuiltinCmdReset: {
+		LangEnglish:            "Fully reset current project session and local agent history",
+		LangChinese:            "彻底重置当前项目会话和本地 Agent 历史",
+		LangTraditionalChinese: "徹底重置當前專案會話和本地 Agent 歷史",
+		LangJapanese:           "現在のプロジェクト会話とローカル Agent 履歴を完全リセット",
+		LangSpanish:            "Restablecer por completo la sesión actual del proyecto y el historial local del agente",
 	},
 	MsgBuiltinCmdStatus: {
 		LangEnglish:            "Show system status",

@@ -783,6 +783,7 @@ app_secret = "your-feishu-app-secret"
 # [projects.platforms.options]
 # token = "your-discord-bot-token"
 # allow_from = "*"  # Allowed Discord user IDs / 允许的 Discord 用户 ID
+# allowed_channel_ids = ""  # Optional: comma-separated channel IDs allowed to trigger the bot / 可选：允许触发机器人的频道 ID，逗号分隔
 # guild_id = ""     # Optional: set for instant slash command registration (per-guild)
 #                   # 可选：设置后 slash 命令秒级生效（仅该服务器）
 # group_reply_all = false  # If true, respond to ALL guild messages without @mention / 设为 true 群聊无需 @ 也响应

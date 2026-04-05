@@ -197,6 +197,7 @@ type Engine struct {
 
 	// When true, append [ctx: ~N%] (or model self-report) to assistant replies shown on platforms.
 	showContextIndicator bool
+	logFullMessages      bool
 
 	// Multi-workspace mode
 	multiWorkspace    bool
@@ -483,6 +484,10 @@ func (e *Engine) SetWebStatusFunc(fn func() string)                    { e.webSt
 // accordingly (e.g. personal task views, role-based access control).
 func (e *Engine) SetInjectSender(v bool) {
 	e.injectSender = v
+}
+
+func (e *Engine) SetLogFullMessages(v bool) {
+	e.logFullMessages = v
 }
 
 // SetAttachmentSendEnabled controls whether side-channel image/file delivery is allowed.
@@ -1244,6 +1249,15 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		"content_len", len(msg.Content),
 		"has_images", len(msg.Images) > 0, "has_audio", msg.Audio != nil, "has_files", len(msg.Files) > 0,
 	)
+	if e.logFullMessages && msg.Content != "" {
+		slog.Info("message content",
+			"platform", msg.Platform,
+			"msg_id", msg.MessageID,
+			"session", msg.SessionKey,
+			"user", msg.UserName,
+			"content", msg.Content,
+		)
+	}
 
 	// Voice message: transcribe to text first
 	if msg.Audio != nil {
@@ -2534,6 +2548,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			suppressDuplicate := normalizedResponse != "" && normalizedResponse == state.sideText
 			state.sideText = ""
 			state.mu.Unlock()
+			sentChunks := 0
 
 			// When tool calls happened and prior text was already surfaced in segments,
 			// only send the unsent remainder. In quiet mode, tool events don't surface
@@ -2547,6 +2562,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							if err := e.sendWithError(p, replyCtx, chunk); err != nil {
 								return
 							}
+							sentChunks++
 						}
 					}
 				}
@@ -2561,8 +2577,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if err := e.sendWithError(p, replyCtx, chunk); err != nil {
 						return
 					}
+					sentChunks++
 				}
 			}
+			slog.Info("turn reply sent",
+				"session", session.ID,
+				"msg_id", msgID,
+				"chunks", sentChunks,
+				"send_duration", time.Since(replyStart),
+				"total_elapsed", time.Since(turnStart),
+			)
 
 			if elapsed := time.Since(replyStart); elapsed >= slowPlatformSend {
 				slog.Warn("slow final reply send", "platform", p.Name(), "elapsed", elapsed, "response_len", len(fullResponse))
@@ -2835,6 +2859,7 @@ var builtinCommands = []struct {
 	{[]string{"doctor"}, "doctor"},
 	{[]string{"upgrade", "update"}, "upgrade"},
 	{[]string{"restart"}, "restart"},
+	{[]string{"reset"}, "reset"},
 	{[]string{"alias"}, "alias"},
 	{[]string{"delete", "del", "rm"}, "delete"},
 	{[]string{"bind"}, "bind"},
@@ -3016,6 +3041,8 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 		e.cmdUpgrade(p, msg, args)
 	case "restart":
 		e.cmdRestart(p, msg)
+	case "reset":
+		e.cmdReset(p, msg)
 	case "alias":
 		e.cmdAlias(p, msg, args)
 	case "delete":
@@ -3322,6 +3349,84 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	} else {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNewSessionCreated))
 	}
+}
+
+func deleteDirContents(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Engine) resetAgentPersistentState(agent Agent) error {
+	var errs []string
+
+	if deleter, ok := agent.(interface {
+		ListSessions(context.Context) ([]AgentSessionInfo, error)
+		DeleteSession(context.Context, string) error
+	}); ok {
+		if list, err := deleter.ListSessions(e.ctx); err == nil {
+			for _, s := range list {
+				if s.ID == "" {
+					continue
+				}
+				if err := deleter.DeleteSession(e.ctx, s.ID); err != nil {
+					errs = append(errs, err.Error())
+				}
+			}
+		} else {
+			errs = append(errs, err.Error())
+		}
+	}
+
+	if mp, ok := agent.(MemoryFileProvider); ok {
+		globalMemory := mp.GlobalMemoryFile()
+		if globalMemory != "" {
+			codexHome := filepath.Dir(globalMemory)
+			for _, sub := range []string{"sessions", "memories"} {
+				if err := deleteDirContents(filepath.Join(codexHome, sub)); err != nil {
+					errs = append(errs, err.Error())
+				}
+			}
+		}
+	}
+
+	if len(errs) > 0 {
+		return fmt.Errorf(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+func (e *Engine) cmdReset(p Platform, msg *Message) {
+	agent, sessions, interactiveKey, err := e.commandContext(p, msg)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+		return
+	}
+
+	slog.Info("cmdReset: cleaning current interactive state", "session_key", msg.SessionKey)
+	e.cleanupInteractiveState(interactiveKey)
+
+	slog.Info("cmdReset: resetting session manager", "session_key", msg.SessionKey)
+	sessions.Reset()
+
+	if err := e.resetAgentPersistentState(agent); err != nil {
+		slog.Warn("cmdReset: reset agent persistent state failed", "error", err)
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf("⚠️ reset 已执行，但清理底层历史时出现问题：%v", err))
+		return
+	}
+
+	sessions.NewSession(msg.SessionKey, "")
+	e.reply(p, msg.ReplyCtx, "✅ 已重置当前项目会话与底层历史。现在开始的是全新会话。")
 }
 
 const listPageSize = 20
